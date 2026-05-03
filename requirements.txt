@@ -1,0 +1,19 @@
+# FunASR 模型热切换控制台程序依赖项
+
+# 核心依赖
+funasr>=1.0.0
+torch>=1.13.0
+torchaudio>=0.13.0
+numpy>=1.21.0
+
+# 音频处理
+pyaudio>=0.2.11
+soundfile>=0.12.0
+
+# 模型下载
+modelscope>=1.9.0
+huggingface-hub>=0.15.0
+
+# 其他
+tqdm>=4.64.0
+omegaconf>=2.2.0
