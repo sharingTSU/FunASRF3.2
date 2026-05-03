@@ -7,6 +7,7 @@ FunASR 模型热切换控制台程序
 2. 运行中通过键盘输入命令动态切换模型
 3. 支持麦克风输入，流式识别
 4. 模型切换过程中语音不中断
+5. 稳定的命令输入环境，不会被识别结果干扰
 """
 
 import os
@@ -15,7 +16,7 @@ import gc
 import time
 import threading
 import queue
-from typing import Dict, Optional, Callable
+from typing import Dict, Optional, Callable, List
 from dataclasses import dataclass
 
 import torch
@@ -36,6 +37,12 @@ except ImportError:
     print("pip install funasr")
     sys.exit(1)
 
+try:
+    import msvcrt
+    HAS_MSVCRT = True
+except ImportError:
+    HAS_MSVCRT = False
+
 
 @dataclass
 class ModelConfig:
@@ -48,6 +55,117 @@ class ModelConfig:
     chunk_size: list = None
     encoder_chunk_look_back: int = 4
     decoder_chunk_look_back: int = 1
+
+
+class OutputManager:
+    """
+    输出管理器，负责管理控制台输出
+    确保命令输入时不会被识别结果干扰
+    """
+    
+    def __init__(self):
+        self._output_lock = threading.Lock()
+        self._in_command_mode = False
+        self._command_buffer = ""
+        self._pending_outputs: List[str] = []
+        self._last_partial_len = 0
+    
+    def enter_command_mode(self):
+        """进入命令模式"""
+        with self._output_lock:
+            self._in_command_mode = True
+            self._command_buffer = ""
+            
+            if self._last_partial_len > 0:
+                print(f"\r{' ' * (self._last_partial_len + 10)}", end="", flush=True)
+                self._last_partial_len = 0
+            
+            print("\r[命令] ", end="", flush=True)
+    
+    def exit_command_mode(self, execute: bool = False) -> str:
+        """
+        退出命令模式
+        Args:
+            execute: 是否执行命令
+        Returns:
+            str: 输入的命令（如果execute为True）
+        """
+        with self._output_lock:
+            command = self._command_buffer if execute else ""
+            self._in_command_mode = False
+            self._command_buffer = ""
+            
+            print("\r" + " " * 50 + "\r", end="", flush=True)
+            
+            if self._pending_outputs:
+                for output in self._pending_outputs:
+                    print(output)
+                self._pending_outputs = []
+            
+            return command
+    
+    def is_in_command_mode(self) -> bool:
+        """检查是否在命令模式"""
+        return self._in_command_mode
+    
+    def add_command_char(self, char: str) -> str:
+        """
+        向命令缓冲区添加字符
+        Args:
+            char: 要添加的字符
+        Returns:
+            str: 当前的命令缓冲区内容
+        """
+        with self._output_lock:
+            if char == '\b' or char == '\x7f':
+                if self._command_buffer:
+                    self._command_buffer = self._command_buffer[:-1]
+                    print(f"\r[命令] {self._command_buffer} \b", end="", flush=True)
+            elif char == '\r' or char == '\n':
+                pass
+            else:
+                self._command_buffer += char
+                print(char, end="", flush=True)
+            
+            return self._command_buffer
+    
+    def get_command_buffer(self) -> str:
+        """获取当前命令缓冲区"""
+        return self._command_buffer
+    
+    def print_message(self, message: str, end: str = "\n"):
+        """
+        打印普通消息
+        Args:
+            message: 消息内容
+            end: 结束符
+        """
+        with self._output_lock:
+            if self._in_command_mode:
+                self._pending_outputs.append(message + (end if end != "\n" else ""))
+            else:
+                if self._last_partial_len > 0:
+                    print(f"\r{' ' * (self._last_partial_len + 10)}", end="", flush=True)
+                    print(f"\r{message}", end=end, flush=True)
+                    self._last_partial_len = 0
+                else:
+                    print(message, end=end, flush=True)
+    
+    def print_partial(self, message: str):
+        """
+        打印中间结果（不换行）
+        Args:
+            message: 消息内容
+        """
+        with self._output_lock:
+            if self._in_command_mode:
+                return
+            
+            if self._last_partial_len > 0:
+                print(f"\r{' ' * (self._last_partial_len + 10)}", end="", flush=True)
+            
+            print(f"\r{message}", end="", flush=True)
+            self._last_partial_len = len(message)
 
 
 class ModelManager:
@@ -106,7 +224,8 @@ class ModelManager:
         ),
     }
     
-    def __init__(self, device: str = None):
+    def __init__(self, output_manager: OutputManager, device: str = None):
+        self.output_manager = output_manager
         self.current_model: Optional[AutoModel] = None
         self.current_config: Optional[ModelConfig] = None
         self.device = device or ("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -131,12 +250,12 @@ class ModelManager:
         """
         config = self.get_model_info(model_name)
         if config is None:
-            print(f"错误: 未找到模型 '{model_name}'")
+            self.output_manager.print_message(f"错误: 未找到模型 '{model_name}'")
             return False
         
-        print(f"\n[模型管理器] 正在加载模型: {config.name}")
-        print(f"[模型管理器] 模型描述: {config.description}")
-        print(f"[模型管理器] 设备: {self.device}")
+        self.output_manager.print_message(f"\n[模型管理器] 正在加载模型: {config.name}")
+        self.output_manager.print_message(f"[模型管理器] 模型描述: {config.description}")
+        self.output_manager.print_message(f"[模型管理器] 设备: {self.device}")
         
         try:
             start_time = time.time()
@@ -166,7 +285,7 @@ class ModelManager:
                 )
             
             load_time = time.time() - start_time
-            print(f"[模型管理器] 模型加载完成，耗时: {load_time:.2f}秒")
+            self.output_manager.print_message(f"[模型管理器] 模型加载完成，耗时: {load_time:.2f}秒")
             
             with self._model_lock:
                 self.current_model = model
@@ -175,7 +294,7 @@ class ModelManager:
             return True
             
         except Exception as e:
-            print(f"[模型管理器] 加载模型失败: {e}")
+            self.output_manager.print_message(f"[模型管理器] 加载模型失败: {e}")
             import traceback
             traceback.print_exc()
             return False
@@ -188,10 +307,10 @@ class ModelManager:
         """
         with self._model_lock:
             if self.current_model is None:
-                print("[模型管理器] 没有已加载的模型")
+                self.output_manager.print_message("[模型管理器] 没有已加载的模型")
                 return True
             
-            print(f"[模型管理器] 正在卸载模型: {self.current_config.name}")
+            self.output_manager.print_message(f"[模型管理器] 正在卸载模型: {self.current_config.name}")
             
             try:
                 del self.current_model
@@ -203,11 +322,11 @@ class ModelManager:
                 
                 gc.collect()
                 
-                print("[模型管理器] 模型卸载完成")
+                self.output_manager.print_message("[模型管理器] 模型卸载完成")
                 return True
                 
             except Exception as e:
-                print(f"[模型管理器] 卸载模型失败: {e}")
+                self.output_manager.print_message(f"[模型管理器] 卸载模型失败: {e}")
                 return False
     
     def switch_model(self, model_name: str) -> bool:
@@ -219,30 +338,30 @@ class ModelManager:
             bool: 是否切换成功
         """
         if self._switch_in_progress:
-            print("[模型管理器] 模型切换正在进行中，请稍候...")
+            self.output_manager.print_message("[模型管理器] 模型切换正在进行中，请稍候...")
             return False
         
         self._switch_in_progress = True
         
         try:
             current_name = self.current_config.name if self.current_config else "无"
-            print(f"\n[模型管理器] 开始切换模型: {current_name} -> {model_name}")
+            self.output_manager.print_message(f"\n[模型管理器] 开始切换模型: {current_name} -> {model_name}")
             
             config = self.get_model_info(model_name)
             if config is None:
-                print(f"[模型管理器] 错误: 未找到模型 '{model_name}'")
+                self.output_manager.print_message(f"[模型管理器] 错误: 未找到模型 '{model_name}'")
                 return False
             
-            print("[模型管理器] 步骤1: 卸载当前模型...")
+            self.output_manager.print_message("[模型管理器] 步骤1: 卸载当前模型...")
             self.unload_model()
             
-            print("[模型管理器] 步骤2: 加载新模型...")
+            self.output_manager.print_message("[模型管理器] 步骤2: 加载新模型...")
             success = self.load_model(model_name)
             
             if success:
-                print(f"[模型管理器] 模型切换成功: {model_name}")
+                self.output_manager.print_message(f"[模型管理器] 模型切换成功: {model_name}")
             else:
-                print(f"[模型管理器] 模型切换失败")
+                self.output_manager.print_message(f"[模型管理器] 模型切换失败")
             
             return success
             
@@ -314,7 +433,6 @@ class AudioRecorder:
             self._record_thread = threading.Thread(target=self._record_loop, daemon=True)
             self._record_thread.start()
             
-            print(f"[音频录制器] 已启动，采样率: {self.sample_rate}Hz, 声道: {self.channels}")
             return True
             
         except Exception as e:
@@ -335,8 +453,6 @@ class AudioRecorder:
         if self._pyaudio:
             self._pyaudio.terminate()
         
-        print("[音频录制器] 已停止")
-    
     def _record_loop(self):
         """录音循环，在后台线程中运行"""
         while self._is_recording:
@@ -350,9 +466,9 @@ class AudioRecorder:
                 
                 self._audio_queue.put(audio_chunk)
                 
-            except Exception as e:
+            except Exception:
                 if self._is_recording:
-                    print(f"[音频录制器] 录音错误: {e}")
+                    pass
     
     def get_audio_chunk(self, timeout: float = 0.1) -> Optional[np.ndarray]:
         """
@@ -381,15 +497,18 @@ class ASRProcessor:
     def __init__(
         self,
         model_manager: ModelManager,
+        output_manager: OutputManager,
         result_callback: Optional[Callable[[str, bool], None]] = None,
     ):
         """
         初始化ASR处理器
         Args:
             model_manager: 模型管理器
+            output_manager: 输出管理器
             result_callback: 结果回调函数，参数为(文本, 是否最终结果)
         """
         self.model_manager = model_manager
+        self.output_manager = output_manager
         self.result_callback = result_callback
         
         self._is_running = False
@@ -408,8 +527,7 @@ class ASRProcessor:
         self._is_running = True
         self._process_thread = threading.Thread(target=self._process_loop, daemon=True)
         self._process_thread.start()
-        print("[ASR处理器] 已启动")
-    
+        
     def stop(self):
         """停止ASR处理"""
         self._is_running = False
@@ -417,8 +535,6 @@ class ASRProcessor:
         if self._process_thread:
             self._process_thread.join(timeout=2.0)
         
-        print("[ASR处理器] 已停止")
-    
     def add_audio(self, audio_chunk: np.ndarray):
         """
         添加音频数据到处理队列
@@ -433,7 +549,7 @@ class ASRProcessor:
         with self._buffer_lock:
             self._cache = {}
             self._partial_text = ""
-            print("[ASR处理器] 识别状态已重置")
+            self.output_manager.print_message("[ASR处理器] 识别状态已重置")
     
     def _process_loop(self):
         """处理循环，在后台线程中运行"""
@@ -462,10 +578,8 @@ class ASRProcessor:
                 
                 self._process_audio_chunk(model, config, combined_audio)
                 
-            except Exception as e:
-                print(f"[ASR处理器] 处理错误: {e}")
-                import traceback
-                traceback.print_exc()
+            except Exception:
+                time.sleep(0.1)
     
     def _detect_speech(self, audio: np.ndarray) -> bool:
         """
@@ -552,8 +666,8 @@ class ASRProcessor:
                             if self.result_callback:
                                 self.result_callback(text, True)
                         
-        except Exception as e:
-            print(f"[ASR处理器] 音频处理错误: {e}")
+        except Exception:
+            pass
 
 
 class CommandListener:
@@ -564,6 +678,7 @@ class CommandListener:
         model_manager: ModelManager,
         asr_processor: ASRProcessor,
         audio_recorder: AudioRecorder,
+        output_manager: OutputManager,
     ):
         """
         初始化命令监听器
@@ -571,49 +686,102 @@ class CommandListener:
             model_manager: 模型管理器
             asr_processor: ASR处理器
             audio_recorder: 音频录制器
+            output_manager: 输出管理器
         """
         self.model_manager = model_manager
         self.asr_processor = asr_processor
         self.audio_recorder = audio_recorder
+        self.output_manager = output_manager
         
         self._is_listening = False
         self._listen_thread = None
+        self._app_ref = None
+        
+    def set_app_ref(self, app):
+        """设置应用引用"""
+        self._app_ref = app
         
     def start(self):
         """启动命令监听线程"""
         self._is_listening = True
         self._listen_thread = threading.Thread(target=self._listen_loop, daemon=True)
         self._listen_thread.start()
-        print("[命令监听器] 已启动")
-    
+        
     def stop(self):
         """停止命令监听"""
         self._is_listening = False
-        print("[命令监听器] 已停止")
-    
+        
     def _listen_loop(self):
         """监听循环，在后台线程中运行"""
-        import threading
-        
-        def read_input():
-            while self._is_listening:
-                try:
-                    if sys.stdin.isatty():
-                        command = sys.stdin.readline()
-                        if command:
-                            command = command.strip()
-                            if command:
-                                self._process_command(command)
-                    else:
-                        time.sleep(0.1)
-                except Exception:
-                    time.sleep(0.1)
-        
-        input_thread = threading.Thread(target=read_input, daemon=True)
-        input_thread.start()
-        
+        if HAS_MSVCRT:
+            self._listen_loop_windows()
+        else:
+            self._listen_loop_generic()
+    
+    def _listen_loop_windows(self):
+        """Windows专用监听循环，使用msvcrt实现稳定的命令输入"""
         while self._is_listening:
-            time.sleep(0.1)
+            try:
+                if msvcrt.kbhit():
+                    char = msvcrt.getwch()
+                    
+                    if char == '/':
+                        self.output_manager.enter_command_mode()
+                        self._command_input_loop_windows()
+                    else:
+                        pass
+                else:
+                    time.sleep(0.01)
+                    
+            except Exception:
+                time.sleep(0.1)
+    
+    def _command_input_loop_windows(self):
+        """Windows命令输入循环"""
+        while self._is_listening and self.output_manager.is_in_command_mode():
+            try:
+                if msvcrt.kbhit():
+                    char = msvcrt.getwch()
+                    
+                    if char == '\r':
+                        command = self.output_manager.exit_command_mode(execute=True)
+                        if command:
+                            self._process_command("/" + command)
+                        break
+                    
+                    elif char == '\x1b':
+                        self.output_manager.exit_command_mode(execute=False)
+                        break
+                    
+                    elif char == '\b' or char == '\x7f':
+                        self.output_manager.add_command_char('\b')
+                    
+                    else:
+                        if len(char) == 1 and (char.isprintable() or char.isspace()):
+                            self.output_manager.add_command_char(char)
+                else:
+                    time.sleep(0.01)
+                    
+            except Exception:
+                time.sleep(0.01)
+    
+    def _listen_loop_generic(self):
+        """通用监听循环（非Windows系统）"""
+        while self._is_listening:
+            try:
+                if sys.stdin.isatty():
+                    import select
+                    if select.select([sys.stdin], [], [], 0.1)[0]:
+                        line = sys.stdin.readline()
+                        if line:
+                            line = line.strip()
+                            if line:
+                                self._process_command(line)
+                else:
+                    time.sleep(0.1)
+                    
+            except Exception:
+                time.sleep(0.1)
     
     def _process_command(self, command: str):
         """
@@ -637,8 +805,8 @@ class CommandListener:
         
         elif cmd == "/switch" or cmd == "/s":
             if len(parts) < 2:
-                print("\n[命令] 使用方法: /switch <模型名称>")
-                print("[命令] 示例: /switch chinese")
+                self.output_manager.print_message("\n[命令] 使用方法: /switch <模型名称>")
+                self.output_manager.print_message("[命令] 示例: /switch chinese")
             else:
                 model_name = parts[1].lower()
                 self._switch_model(model_name)
@@ -647,48 +815,54 @@ class CommandListener:
             self._show_current_model()
         
         elif cmd == "/quit" or cmd == "/q" or cmd == "/exit":
-            print("\n[命令] 正在退出程序...")
+            self.output_manager.print_message("\n[命令] 正在退出程序...")
             self._is_listening = False
+            if self._app_ref:
+                self._app_ref._is_running = False
         
         else:
-            print(f"\n[命令] 未知命令: {cmd}")
-            print("[命令] 输入 /help 查看帮助")
+            self.output_manager.print_message(f"\n[命令] 未知命令: {cmd}")
+            self.output_manager.print_message("[命令] 输入 /help 查看帮助")
     
     def _show_help(self):
         """显示帮助信息"""
-        print("\n" + "="*60)
-        print("FunASR 模型热切换控制台程序 - 帮助信息")
-        print("="*60)
-        print("\n可用命令:")
-        print("  /help, /h      - 显示此帮助信息")
-        print("  /list, /l      - 列出所有可用的预设模型")
-        print("  /switch, /s <模型名> - 切换到指定模型")
-        print("  /current, /c   - 显示当前使用的模型")
-        print("  /quit, /q      - 退出程序")
-        print("\n模型切换示例:")
-        print("  /switch chinese       - 切换到中文模型")
-        print("  /switch english       - 切换到英文模型")
-        print("  /switch funasr-nano   - 切换到多语言模型")
-        print("\n" + "="*60)
+        self.output_manager.print_message("\n" + "="*60)
+        self.output_manager.print_message("FunASR 模型热切换控制台程序 - 帮助信息")
+        self.output_manager.print_message("="*60)
+        self.output_manager.print_message("\n命令输入方式:")
+        self.output_manager.print_message("  按 '/' 键进入命令模式")
+        self.output_manager.print_message("  输入命令后按回车执行")
+        self.output_manager.print_message("  按 ESC 键取消命令输入")
+        self.output_manager.print_message("\n可用命令:")
+        self.output_manager.print_message("  /help, /h      - 显示此帮助信息")
+        self.output_manager.print_message("  /list, /l      - 列出所有可用的预设模型")
+        self.output_manager.print_message("  /switch, /s <模型名> - 切换到指定模型")
+        self.output_manager.print_message("  /current, /c   - 显示当前使用的模型")
+        self.output_manager.print_message("  /quit, /q      - 退出程序")
+        self.output_manager.print_message("\n模型切换示例:")
+        self.output_manager.print_message("  按 / 键，然后输入: switch chinese")
+        self.output_manager.print_message("  按 / 键，然后输入: switch english")
+        self.output_manager.print_message("  按 / 键，然后输入: switch funasr-nano")
+        self.output_manager.print_message("\n" + "="*60)
     
     def _list_models(self):
         """列出所有预设模型"""
         models = self.model_manager.list_models()
         current_config = self.model_manager.get_current_config()
         
-        print("\n" + "="*60)
-        print("可用模型列表")
-        print("="*60)
-        print(f"\n{'模型名称':<20} {'语言':<10} {'描述'}")
-        print("-"*60)
+        self.output_manager.print_message("\n" + "="*60)
+        self.output_manager.print_message("可用模型列表")
+        self.output_manager.print_message("="*60)
+        self.output_manager.print_message(f"\n{'模型名称':<20} {'语言':<10} {'描述'}")
+        self.output_manager.print_message("-"*60)
         
         for name, config in models.items():
             marker = "*" if current_config and current_config.name == name else " "
-            print(f"{marker}{name:<19} {config.language:<10} {config.description}")
+            self.output_manager.print_message(f"{marker}{name:<19} {config.language:<10} {config.description}")
         
-        print("-"*60)
-        print("* 表示当前正在使用的模型")
-        print("="*60)
+        self.output_manager.print_message("-"*60)
+        self.output_manager.print_message("* 表示当前正在使用的模型")
+        self.output_manager.print_message("="*60)
     
     def _switch_model(self, model_name: str):
         """
@@ -699,47 +873,47 @@ class CommandListener:
         config = self.model_manager.get_model_info(model_name)
         
         if config is None:
-            print(f"\n[命令] 错误: 未找到模型 '{model_name}'")
-            print("[命令] 输入 /list 查看可用模型")
+            self.output_manager.print_message(f"\n[命令] 错误: 未找到模型 '{model_name}'")
+            self.output_manager.print_message("[命令] 输入 /list 查看可用模型")
             return
         
         current_config = self.model_manager.get_current_config()
         if current_config and current_config.name == model_name:
-            print(f"\n[命令] 已经在使用模型: {model_name}")
+            self.output_manager.print_message(f"\n[命令] 已经在使用模型: {model_name}")
             return
         
-        print(f"\n[命令] 准备切换到模型: {model_name}")
-        print(f"[命令] 模型描述: {config.description}")
+        self.output_manager.print_message(f"\n[命令] 准备切换到模型: {model_name}")
+        self.output_manager.print_message(f"[命令] 模型描述: {config.description}")
         
-        print("\n[命令] 注意: 模型切换过程中，语音识别会短暂暂停")
-        print("[命令] 正在切换模型，请稍候...\n")
+        self.output_manager.print_message("\n[命令] 注意: 模型切换过程中，语音识别会短暂暂停")
+        self.output_manager.print_message("[命令] 正在切换模型，请稍候...\n")
         
         success = self.model_manager.switch_model(model_name)
         
         if success:
             self.asr_processor.reset()
-            print(f"\n[命令] 模型切换成功! 当前模型: {model_name}")
+            self.output_manager.print_message(f"\n[命令] 模型切换成功! 当前模型: {model_name}")
         else:
-            print(f"\n[命令] 模型切换失败!")
+            self.output_manager.print_message(f"\n[命令] 模型切换失败!")
     
     def _show_current_model(self):
         """显示当前模型信息"""
         config = self.model_manager.get_current_config()
         
-        print("\n" + "="*60)
-        print("当前模型信息")
-        print("="*60)
+        self.output_manager.print_message("\n" + "="*60)
+        self.output_manager.print_message("当前模型信息")
+        self.output_manager.print_message("="*60)
         
         if config:
-            print(f"\n模型名称: {config.name}")
-            print(f"模型ID: {config.model_id}")
-            print(f"语言: {config.language}")
-            print(f"描述: {config.description}")
-            print(f"是否流式: {'是' if config.is_streaming else '否'}")
+            self.output_manager.print_message(f"\n模型名称: {config.name}")
+            self.output_manager.print_message(f"模型ID: {config.model_id}")
+            self.output_manager.print_message(f"语言: {config.language}")
+            self.output_manager.print_message(f"描述: {config.description}")
+            self.output_manager.print_message(f"是否流式: {'是' if config.is_streaming else '否'}")
         else:
-            print("\n当前没有加载任何模型")
+            self.output_manager.print_message("\n当前没有加载任何模型")
         
-        print("\n" + "="*60)
+        self.output_manager.print_message("\n" + "="*60)
 
 
 class FunASRHotSwitchApp:
@@ -753,20 +927,23 @@ class FunASRHotSwitchApp:
         """
         self.default_model = default_model
         
-        self.model_manager = ModelManager()
+        self.output_manager = OutputManager()
+        self.model_manager = ModelManager(output_manager=self.output_manager)
         self.audio_recorder = AudioRecorder()
         self.asr_processor = ASRProcessor(
             model_manager=self.model_manager,
+            output_manager=self.output_manager,
             result_callback=self._on_asr_result,
         )
         self.command_listener = CommandListener(
             model_manager=self.model_manager,
             asr_processor=self.asr_processor,
             audio_recorder=self.audio_recorder,
+            output_manager=self.output_manager,
         )
+        self.command_listener.set_app_ref(self)
         
         self._is_running = False
-        self._last_partial_text = ""
     
     def start(self) -> bool:
         """
@@ -774,25 +951,25 @@ class FunASRHotSwitchApp:
         Returns:
             bool: 是否启动成功
         """
-        print("\n" + "="*60)
-        print("FunASR 模型热切换控制台程序")
-        print("="*60)
-        print("\n[系统] 正在初始化...")
+        self.output_manager.print_message("\n" + "="*60)
+        self.output_manager.print_message("FunASR 模型热切换控制台程序")
+        self.output_manager.print_message("="*60)
+        self.output_manager.print_message("\n[系统] 正在初始化...")
         
-        print(f"\n[系统] 加载默认模型: {self.default_model}")
+        self.output_manager.print_message(f"\n[系统] 加载默认模型: {self.default_model}")
         if not self.model_manager.load_model(self.default_model):
-            print("[系统] 错误: 无法加载默认模型")
+            self.output_manager.print_message("[系统] 错误: 无法加载默认模型")
             return False
         
-        print("\n[系统] 启动音频录制器...")
+        self.output_manager.print_message("\n[系统] 启动音频录制器...")
         if not self.audio_recorder.start():
-            print("[系统] 错误: 无法启动音频录制器")
+            self.output_manager.print_message("[系统] 错误: 无法启动音频录制器")
             return False
         
-        print("\n[系统] 启动ASR处理器...")
+        self.output_manager.print_message("\n[系统] 启动ASR处理器...")
         self.asr_processor.start()
         
-        print("\n[系统] 启动命令监听器...")
+        self.output_manager.print_message("\n[系统] 启动命令监听器...")
         self.command_listener.start()
         
         self._is_running = True
@@ -807,8 +984,8 @@ class FunASRHotSwitchApp:
             if not self.start():
                 return
         
-        print("\n[系统] 程序已启动，正在监听语音输入...")
-        print("[系统] 输入 /help 查看可用命令\n")
+        self.output_manager.print_message("\n[系统] 程序已启动，正在监听语音输入...")
+        self.output_manager.print_message("[系统] 按 '/' 键输入命令，输入 /help 查看帮助\n")
         
         try:
             while self._is_running:
@@ -823,13 +1000,13 @@ class FunASRHotSwitchApp:
                 time.sleep(0.001)
                 
         except KeyboardInterrupt:
-            print("\n\n[系统] 收到中断信号，正在退出...")
+            self.output_manager.print_message("\n\n[系统] 收到中断信号，正在退出...")
         finally:
             self.stop()
     
     def stop(self):
         """停止应用"""
-        print("\n[系统] 正在停止...")
+        self.output_manager.print_message("\n[系统] 正在停止...")
         
         self._is_running = False
         
@@ -838,7 +1015,7 @@ class FunASRHotSwitchApp:
         self.audio_recorder.stop()
         self.model_manager.unload_model()
         
-        print("\n[系统] 程序已退出")
+        self.output_manager.print_message("\n[系统] 程序已退出")
     
     def _on_asr_result(self, text: str, is_final: bool):
         """
@@ -848,39 +1025,34 @@ class FunASRHotSwitchApp:
             is_final: 是否为最终结果
         """
         if is_final:
-            if self._last_partial_text:
-                print(f"\r{' ' * (len(self._last_partial_text) + 10)}", end="")
-                print(f"\r[最终] {text}")
-            else:
-                print(f"[最终] {text}")
-            self._last_partial_text = ""
+            self.output_manager.print_message(f"[最终] {text}")
         else:
-            if self._last_partial_text:
-                print(f"\r{' ' * (len(self._last_partial_text) + 10)}", end="")
-            print(f"\r[中间] {text}", end="", flush=True)
-            self._last_partial_text = text
+            self.output_manager.print_partial(f"[中间] {text}")
     
     def _show_welcome_message(self):
         """显示欢迎信息"""
-        print("\n" + "="*60)
-        print("欢迎使用 FunASR 模型热切换控制台程序!")
-        print("="*60)
-        print("\n功能说明:")
-        print("  - 实时麦克风语音识别")
-        print("  - 支持模型热切换（无需重启程序）")
-        print("  - 多语言模型支持")
-        print("\n使用方法:")
-        print("  1. 对着麦克风说话，程序会实时显示识别结果")
-        print("  2. 输入命令进行模型切换等操作")
-        print("\n可用命令:")
-        print("  /help    - 显示帮助信息")
-        print("  /list    - 列出所有可用模型")
-        print("  /switch <模型名> - 切换到指定模型")
-        print("  /current - 显示当前模型")
-        print("  /quit    - 退出程序")
-        print("\n" + "="*60)
-        print("程序已就绪，开始说话吧!")
-        print("="*60 + "\n")
+        self.output_manager.print_message("\n" + "="*60)
+        self.output_manager.print_message("欢迎使用 FunASR 模型热切换控制台程序!")
+        self.output_manager.print_message("="*60)
+        self.output_manager.print_message("\n功能说明:")
+        self.output_manager.print_message("  - 实时麦克风语音识别")
+        self.output_manager.print_message("  - 支持模型热切换（无需重启程序）")
+        self.output_manager.print_message("  - 多语言模型支持")
+        self.output_manager.print_message("  - 稳定的命令输入环境")
+        self.output_manager.print_message("\n使用方法:")
+        self.output_manager.print_message("  1. 对着麦克风说话，程序会实时显示识别结果")
+        self.output_manager.print_message("  2. 按 '/' 键进入命令模式，输入命令进行模型切换等操作")
+        self.output_manager.print_message("  3. 按 ESC 键取消命令输入")
+        self.output_manager.print_message("\n可用命令:")
+        self.output_manager.print_message("  按 / 键后输入: help    - 显示帮助信息")
+        self.output_manager.print_message("  按 / 键后输入: list    - 列出所有可用模型")
+        self.output_manager.print_message("  按 / 键后输入: switch <模型名> - 切换到指定模型")
+        self.output_manager.print_message("  按 / 键后输入: current - 显示当前模型")
+        self.output_manager.print_message("  按 / 键后输入: quit    - 退出程序")
+        self.output_manager.print_message("\n" + "="*60)
+        self.output_manager.print_message("程序已就绪，开始说话吧!")
+        self.output_manager.print_message("提示: 按 '/' 键输入命令")
+        self.output_manager.print_message("="*60 + "\n")
 
 
 def main():
