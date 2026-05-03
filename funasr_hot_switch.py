@@ -174,8 +174,8 @@ class ModelManager:
     PRESET_MODELS = {
         "chinese": ModelConfig(
             name="chinese",
-            model_id="iic/speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online",
-            description="中文流式识别模型 (Paraformer)",
+            model_id="damo/speech_paraformer_asr_nat-zh-cn-16k-common-vocab8404-online",
+            description="中文流式识别模型 (Paraformer，支持中英文)",
             language="中文",
             is_streaming=True,
             chunk_size=[0, 10, 5],
@@ -184,8 +184,8 @@ class ModelManager:
         ),
         "chinese-large": ModelConfig(
             name="chinese-large",
-            model_id="iic/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
-            description="中文大模型流式识别 (Paraformer-large)",
+            model_id="damo/speech_paraformer-large_asr_nat-zh-cn-16k-common-vocab8404-online",
+            description="中文大模型流式识别 (Paraformer-large，支持中英文)",
             language="中文",
             is_streaming=True,
             chunk_size=[0, 10, 5],
@@ -194,9 +194,39 @@ class ModelManager:
         ),
         "english": ModelConfig(
             name="english",
-            model_id="iic/speech_paraformer_asr_nat-en-16k-common-vocab10026-online",
-            description="英文流式识别模型 (Paraformer)",
+            model_id="damo/speech_UniASR_asr_2pass-en-16k-common-vocab1080-tensorflow1-online",
+            description="英文流式识别模型 (UniASR)",
             language="英文",
+            is_streaming=True,
+            chunk_size=[0, 10, 5],
+            encoder_chunk_look_back=4,
+            decoder_chunk_look_back=1
+        ),
+        "japanese": ModelConfig(
+            name="japanese",
+            model_id="damo/speech_UniASR_asr_2pass-ja-16k-common-vocab93-tensorflow1-online",
+            description="日语流式识别模型 (UniASR)",
+            language="日语",
+            is_streaming=True,
+            chunk_size=[0, 10, 5],
+            encoder_chunk_look_back=4,
+            decoder_chunk_look_back=1
+        ),
+        "korean": ModelConfig(
+            name="korean",
+            model_id="damo/speech_UniASR_asr_2pass-ko-16k-common-vocab6400-tensorflow1-online",
+            description="韩语流式识别模型 (UniASR)",
+            language="韩语",
+            is_streaming=True,
+            chunk_size=[0, 10, 5],
+            encoder_chunk_look_back=4,
+            decoder_chunk_look_back=1
+        ),
+        "cantonese": ModelConfig(
+            name="cantonese",
+            model_id="damo/speech_UniASR_asr_2pass-cantonese-CHS-16k-common-vocab1468-tensorflow1-online",
+            description="粤语流式识别模型 (UniASR，简体中文输出)",
+            language="粤语",
             is_streaming=True,
             chunk_size=[0, 10, 5],
             encoder_chunk_look_back=4,
@@ -214,8 +244,8 @@ class ModelManager:
         ),
         "sensevoice": ModelConfig(
             name="sensevoice",
-            model_id="iic/SenseVoiceSmall",
-            description="SenseVoice 多语言语音识别模型",
+            model_id="damo/SenseVoiceSmall",
+            description="SenseVoice 多语言语音识别模型 (支持中、英、日、韩、粤)",
             language="多语言",
             is_streaming=False,
             chunk_size=[0, 10, 5],
@@ -1075,7 +1105,11 @@ def main():
         type=str,
         default="chinese",
         help="默认加载的模型名称 (默认: chinese)",
-        choices=["chinese", "chinese-large", "english", "funasr-nano", "sensevoice"]
+        choices=[
+            "chinese", "chinese-large", "english", 
+            "japanese", "korean", "cantonese",
+            "funasr-nano", "sensevoice"
+        ]
     )
     
     parser.add_argument(
@@ -1088,11 +1122,14 @@ def main():
     
     if args.list_models:
         print("\n可用模型列表:")
-        print("  chinese       - 中文流式识别模型 (Paraformer)")
-        print("  chinese-large - 中文大模型流式识别 (Paraformer-large)")
-        print("  english       - 英文流式识别模型 (Paraformer)")
+        print("  chinese       - 中文流式识别模型 (Paraformer，支持中英文)")
+        print("  chinese-large - 中文大模型流式识别 (Paraformer-large，支持中英文)")
+        print("  english       - 英文流式识别模型 (UniASR)")
+        print("  japanese      - 日语流式识别模型 (UniASR)")
+        print("  korean        - 韩语流式识别模型 (UniASR)")
+        print("  cantonese     - 粤语流式识别模型 (UniASR，简体中文输出)")
         print("  funasr-nano   - Fun-ASR-Nano 多语言模型 (支持31种语言)")
-        print("  sensevoice    - SenseVoice 多语言语音识别模型")
+        print("  sensevoice    - SenseVoice 多语言语音识别模型 (支持中、英、日、韩、粤)")
         print("")
         return
     
